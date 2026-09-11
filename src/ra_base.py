@@ -28,6 +28,7 @@ import copy
 from datetime import datetime
 
 from http.client import responses
+import numpy as np
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 from itertools import product
@@ -37,9 +38,14 @@ from swchp2pcom import SwchPeer
 from cluster_builder import Swarmchestrate
 from sardou import Sardou
 
+# IPFE private ranking (submodule)
+_IPFE_DIR = Path(__file__).resolve().parent.parent / "ipfe_resource_ranking"
+if str(_IPFE_DIR) not in sys.path:
+    sys.path.insert(0, str(_IPFE_DIR))
+from private_protocol import decrypt_combination_scores, encrypt_offer_values
+
 # TOSCA evaluation functions
 from capability_evaluator import can_fulfill_requirement, get_matching_instances
-from offer_evaluator import OfferEvaluator
 
 # RA utility functions
 from dotenv import load_dotenv
@@ -104,6 +110,8 @@ class ResourceAgent:
         self.job_responses = {} # store the resource responses from RAs for each job [job_id][ra_id]
         self.job_clients = {} # store the client_id for each job [job_id]
         self.job_capreg_allocated = {} # store the allocated job IDs for each job [job_id]
+        self.private_ranking_jobs = {} # Hub-only functional keys and public contexts
+        self.private_ranking_public = {} # public encryption context received per job
 
         self.master_info = {} # store the master info for each job [job_id]{ip, port, k3s_token}
         self.job_offers = {} # job_offer stores the offer that fulfills a job request [job_id][]
@@ -122,6 +130,10 @@ class ResourceAgent:
         self.credentials = self.config.get('credentials', {})
         self.hub_ra_ip = self.config.get('hub_ra_ip', '')
         self.trust_store = TrustStore()
+        self.tkg_url = _os.getenv(
+            "IPFE_TKG_URL",
+            _os.getenv("IPFE_AUTHORITY_URL", "http://trusted-key-generator:8000"),
+        ).rstrip("/")
 
         # Setup logging
         load_dotenv()
@@ -235,7 +247,8 @@ class ResourceAgent:
         #    except yaml.YAMLError as exc:
         #        print(exc)
         self.capreg.initialize_capacity_by_content(capacity_content)
-        
+        self._normalize_network_allow_case()
+
         self.capacity = self._load_config(capacity_file) if capacity_file else {}
         self.logger.debug("[STAGE=INIT RA=%s] Loaded capacity: %s", self.ra_id, self.capacity)
         self._maybe_dump_capacity("initialised")
@@ -299,6 +312,34 @@ class ResourceAgent:
             logging.error(f"Error loading config {config_file}: {e}")
             return {}
 
+    def _normalize_network_allow_case(self):
+        """Lowercase string members of the network explicit allow-lists in the
+        parsed capacity registry.
+
+        swchcapreg's expression evaluator lowercases the requirement side of a
+        node_filter (e.g. ['ALL', 80] -> ['all', 80]) but compares it against the
+        capacity value verbatim. The TOSCA profile injects an uppercase 'ALL'
+        sentinel, so 'all' in ['ALL'] is False and every host requirement that
+        carries a network allow-list silently fails to match. Normalizing the
+        capacity side to lowercase makes the comparison case-insensitive on both
+        ends. Non-string entries (port numbers) are left untouched.
+        """
+        cap = getattr(self.capreg, "capacity", None) or {}
+        flavour_groups = []
+        if "cloud" in cap and "flavours" in cap.get("cloud", {}):
+            flavour_groups.append(cap["cloud"]["flavours"])
+        if "edge" in cap and "capacities" in cap.get("edge", {}):
+            flavour_groups.append(cap["edge"]["capacities"])
+
+        for flavours in flavour_groups:
+            for flavour in flavours.values():
+                if not isinstance(flavour, dict):
+                    continue
+                for key in ("network.explicit-tcp-allow", "network.explicit-udp-allow"):
+                    entries = flavour.get(key)
+                    if isinstance(entries, list):
+                        flavour[key] = [e.lower() if isinstance(e, str) else e for e in entries]
+
     def _setup_logging(self):
         """Setup logging configuration"""
         configured_level = str(_os.getenv(
@@ -340,6 +381,82 @@ class ResourceAgent:
         if isinstance(value, list):
             return [cls._redact_sensitive(item) for item in value]
         return value
+
+    def _qos_priorities_for_job(self, job_id):
+        qos_priority = get_qos_priorities(self.tosca[job_id].get_qos())
+        if qos_priority:
+            return {name: float(value) for name, value in qos_priority.items()}
+        return {
+            "reliability": 1.0,
+            "latency": 1.0,
+            "energy": 1.0,
+            "bandwidth": 1.0,
+            "price": 1.0,
+        }
+
+    def _create_private_ranking_job(self, job_id):
+        """Ask the TKG for public and functional job keys."""
+        response = requests.post(
+            f"{self.tkg_url}/v1/jobs",
+            json={
+                "job_id": job_id,
+                "qos_priority": self._qos_priorities_for_job(job_id),
+            },
+            timeout=120,
+        )
+        response.raise_for_status()
+        material = response.json()
+        if "public_context" not in material or "functional_key" not in material:
+            raise ValueError("Trusted Key Generator returned incomplete key material")
+        self.private_ranking_jobs[job_id] = material
+        self.private_ranking_public[job_id] = material["public_context"]
+        return material["public_context"]
+
+    def _encrypt_resource_offers(self, job_id, offers, public_context):
+        """Remove plaintext QoS characteristics and attach one IPFE ciphertext."""
+        protected = {}
+        for microservice_id, resource_offers in offers.items():
+            if not isinstance(resource_offers, dict):
+                protected[microservice_id] = resource_offers
+                continue
+            protected[microservice_id] = {}
+            for offer_id, offer in resource_offers.items():
+                if not isinstance(offer, dict) or "ids" not in offer or "characteristics" not in offer:
+                    protected[microservice_id][offer_id] = offer
+                    continue
+                characteristics = offer["characteristics"]
+                raw_values = {
+                    # The TKG replaces this placeholder with its trusted score
+                    # before ranking; an RA cannot self-assert reliability.
+                    "reliability": 0.0,
+                    "energy": float(characteristics.get("energy.consumption", 0)),
+                    "bandwidth": float(characteristics.get("host.bandwidth", 0)),
+                    "latency": float(characteristics.get("latency", 1)),
+                    "price": float(characteristics.get("pricing.cost", 0)),
+                }
+                public_offer = {
+                    key: value for key, value in offer.items()
+                    if key != "characteristics"
+                }
+                public_offer["encrypted_qos"] = encrypt_offer_values(
+                    raw_values, public_context
+                )
+                public_offer["private_ranking"] = {
+                    "key_id": public_context["key_id"],
+                    "config_id": public_context["config_id"],
+                }
+                protected[microservice_id][offer_id] = public_offer
+        return protected
+
+    def _local_offer(self, job_id, microservice_id, offer_id):
+        """Resolve full private offer from this RA's capacity registry."""
+        offers = self.capreg.resource_offer_query_all(job_id)
+        try:
+            return offers[microservice_id][offer_id]
+        except KeyError as exc:
+            raise ValueError(
+                f"Local offer {offer_id} for {microservice_id} is unavailable"
+            ) from exc
 
     def initialize_peer(self):
         """Initialize P2P peer with configuration"""
@@ -680,7 +797,8 @@ class ResourceAgent:
                     #"ask_yaml" : self.job_tosca[job_id], #"tosca.yaml", #/ rm ask_yaml = self.tosca[job_id].get_requirements()
                     #"ask_yaml": ask_yaml,
                     "timestamp": message.get('timestamp'),
-                    "hub_ra": self.peer.peer_id
+                    "hub_ra": self.peer.peer_id,
+                    "private_ranking": private_ranking_context,
                     #"hub_ra": self.ra_id
                 }
 
@@ -691,7 +809,10 @@ class ResourceAgent:
                                       self.ra_id, job_id, ra_id)
 
                 # Process locally as well
-                self._process_job_requirements(job_id, client_id, save_path, self.peer.peer_id)
+                self._process_job_requirements(
+                    job_id, client_id, save_path, self.peer.peer_id,
+                    private_ranking_context,
+                )
             else:
                 self.logger.warning("[STAGE=OFFERS RA=%s APP=%s] Non-hub RA received direct application submission",
                                     self.ra_id, job_id)
@@ -824,6 +945,10 @@ class ResourceAgent:
             self.logger.error(f"RA{self.ra_id}: Download from OptimusDB failed: {ask_yaml['error']}")
 
         hub_ra = message.get('hub_ra')
+        private_ranking_context = message.get('private_ranking')
+        if not private_ranking_context:
+            raise ValueError("Job broadcast is missing private-ranking context")
+        self.private_ranking_public[job_id] = private_ranking_context
         all_ras = self.peer.find_peers({"peer_type": "RA"})
 
         save_path = f"./KB/tosca_{job_id}.yaml"
@@ -833,7 +958,9 @@ class ResourceAgent:
                           self.ra_id, job_id, save_path)
         
         # Process job requirements
-        self._process_job_requirements(job_id, client_id, save_path, hub_ra)
+        self._process_job_requirements(
+            job_id, client_id, save_path, hub_ra, private_ranking_context
+        )
 
     # cap-lib-DONE: replace this _process_job_requirements func to support cap-lib
     def _process_job_requirements(self, job_id: str, client_id: str, ask_yaml: str, hub_ra: str):
@@ -862,7 +989,7 @@ class ResourceAgent:
            "cap_id": self.ra_cap_id,
            "provider": self.capacity.get('metadata', {}).get('resource-provider'),
            "timestamp": time.time(),
-           "responses": offers
+           "responses": protected_offers
         }
 
         all_ras = self.peer.find_peers({"peer_type": "RA"})
@@ -1233,10 +1360,6 @@ class ResourceAgent:
             # Use .values() to get the dictionary data, not just the "combination_1" string
             for i, combination in enumerate(valid_combinations.values(), 1):
                 resource_items = []
-                energy_consumption = 0
-                total_bandwidth = 0
-                total_price = 0
-                total_reliability = 0
                 # combination.keys() are now "details_v1", "ratings_v1", etc.
                 for ms_id in sorted(combination.keys()):
                     # This is the inner dict (e.g., the "ra-fuelics..." key)
@@ -1244,16 +1367,6 @@ class ResourceAgent:
                     
                     for offer_id, data in offers.items():
                         ids = data['ids']
-                        chars = data['characteristics']
-                        
-                        # Update totals using the 'characteristics' keys from your JSON
-                        energy_consumption += chars.get('energy.consumption', 0)
-                        total_price += chars.get('pricing.cost', 0)
-                        total_reliability += trust_scores.get(ids.get('ra_id', ''), 1.0)  # Default to 1.0 if not found
-
-                        # Bandwidth is a string in some JSONs, ensure it's an int
-                        total_bandwidth += int(chars.get('host.bandwidth', 0))
-                        
                         ra_id = ids.get('ra_id', 'unknown')
                         resource_items.append(f"{ms_id}: {ra_id}")
 
@@ -1284,28 +1397,13 @@ class ResourceAgent:
                              self.ra_id, job_id, selected_index + 1)
             
             resource_items = []
-            energy_consumption = 0
-            total_bandwidth = 0
-            total_price = 0
-            total_reliability = 0
             for ms_id in sorted(selected_combination.keys()):
                 offers = selected_combination[ms_id]
             
                 # The JSON has an offer_id key (like 'ra-fuelics...') before the data
                 for offer_id, data in offers.items():
                     ids = data.get('ids', {})
-                    chars = data.get('characteristics', {})
-                    
-                    # Check for 'count' safely; use 1 as default if missing
-                    count = data.get('count', 1)
-                    
                     ra_id = ids.get('ra_id', 'unknown')
-                    
-                    # Use the dot-notation keys from your actual JSON characteristics
-                    energy_consumption += chars.get('energy.consumption', 0)
-                    total_price += chars.get('pricing.cost', 0)
-                    total_bandwidth += int(chars.get('host.bandwidth', 0))
-                    total_reliability += trust_scores.get(ids.get('ra_id', ''), 1.0)
                     resource_items.append(f"{ms_id}: {ra_id}")
 
             
@@ -1857,7 +1955,9 @@ class ResourceAgent:
                               self.ra_id, job_id, node_name, lead_resource_offer)
             ms_name = next(iter(lead_resource_offer))
             offer_id = next(iter(lead_resource_offer[ms_name]))
-            lead_resource_ids = lead_resource_offer[ms_name][offer_id]
+            local_offer = self._local_offer(job_id, ms_name, offer_id)
+            lead_resource_offer = {ms_name: {offer_id: local_offer}}
+            lead_resource_ids = local_offer
 
             # Get a Sardou object of the CDT
             cdt = Sardou(self.capacity_file)
@@ -1879,7 +1979,9 @@ class ResourceAgent:
             if cloud_type == "edge":
                 cloud = cloud_type
             else:
-                cloud = lead_resource_ids["ids"]["provider_id"]
+                cloud = node_info.get(
+                    "cloud", lead_resource_ids["ids"]["provider_id"]
+                )
                 if cloud == "openstack":
                     ssh_key_path = node_info.get("key_name", "")
             self.logger.debug(f"cloud is {cloud}, ssh_key path is {ssh_key_path} \n")
@@ -2412,7 +2514,7 @@ class ResourceAgent:
         if cloud_type == "edge":
             cloud = cloud_type
         else:
-            cloud = offer_data["ids"]["provider_id"]
+            cloud = node_info.get("cloud", offer_data["ids"]["provider_id"])
             if cloud == "openstack":
                 ssh_key_path = node_info.get("key_name", "")
         
