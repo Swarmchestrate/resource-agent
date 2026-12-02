@@ -199,6 +199,8 @@ p2p_listen_port: 5000
 
     # ✅ Leader
     if leader_name:
+        if "_" in leader_name:
+            leader_name = leader_name.replace("_", "-")
         filename = f"config-{leader_name}.yaml"
         sa_id = f"SA-{leader_name}"
         block = make_block(sa_id, "leader", leader_name)
@@ -209,6 +211,8 @@ p2p_listen_port: 5000
 
     # ✅ Workers
     for worker in workers:
+        if "_" in worker:
+            worker = worker.replace("_", "-")
         filename = f"config-{worker}.yaml"
         sa_id = f"SA-{worker}"
         block = make_block(sa_id, "worker", worker)
