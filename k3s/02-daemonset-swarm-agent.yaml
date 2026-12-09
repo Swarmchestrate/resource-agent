@@ -16,7 +16,7 @@ spec:
       containers:
       - name: swarm-agent
         #image: zewang42/swarm-agent-7.0:amd
-        image: ghcr.io/swarmchestrate/swarm-agent:dev
+        image: ghcr.io/swarmchestrate/swarm-agent:0.1.0
         imagePullPolicy: Always
         ports:
         - containerPort: 9090
