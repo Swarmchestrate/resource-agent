@@ -1,3 +1,4 @@
+import threading
 """Integration test for the complete private-ranking protocol workflow."""
 
 import asyncio
@@ -24,6 +25,9 @@ from ra_base import ResourceAgent
 
 
 class FakeTosca:
+    def get_requirements(self):
+        return {"service-a": {}, "service-b": {}}
+
     def get_qos(self):
         return {
             "reliability": 1,
@@ -39,7 +43,7 @@ class FakeTrustStore:
 
     def get_trust_score(self, owner, default=1.0):
         self.lookups.append(owner)
-        return {"Hub-RA": 0.2, "Worker-RA": 0.9}.get(owner, default)
+        return {"cap-Hub-RA": 0.2, "cap-Worker-RA": 0.9}.get(owner, default)
 
 
 class FakeCapacityRegistry:
@@ -99,6 +103,7 @@ def make_offer(ra_id, microservice, quality):
             "res_id": f"{ra_id.lower()}-capacity",
             "res_type": "edge",
             "offer_id": offer_id,
+            "ms_id": microservice,
             "provider_id": ra_id.lower(),
         },
         "properties": {"microservice": microservice},
@@ -136,6 +141,20 @@ def make_agent(ra_id, offers, bus, job_id):
     agent.job_states = {job_id: {"state": "Pending"}}
     agent.lead_resource = {}
     agent.tosca = {job_id: FakeTosca()}
+    # Agent state added on main since the private-ranking tests were written
+    agent.ra_cap_id = f"cap-{ra_id}"
+    agent.resource_lock = threading.Lock()
+    agent.deployment_lock = threading.RLock()
+    agent.deletion_lock = threading.RLock()
+    agent.pending_deployments = {}
+    agent.sa_deployment_contexts = {}
+    agent.pending_deletions = {}
+    agent.deleted_jobs = set()
+    agent.job_capreg_allocated = {}
+    agent.master_info = {}
+    agent.capacity_dump_enabled = False
+    agent.config = {}
+    agent.dry_run = True
     return agent
 
 
@@ -210,9 +229,9 @@ def test_complete_private_ranking_workflow(monkeypatch, tmp_path):
         f"/v1/jobs/{job_id}/rank",
     ]
     rank_request = tkg_requests[-1][1]
-    assert set(rank_request["offer_owners"].values()) == {"Hub-RA", "Worker-RA"}
+    assert set(rank_request["offer_owners"].values()) == {"cap-Hub-RA", "cap-Worker-RA"}
     assert len(rank_request["combinations"]) == 4
-    assert set(trust_store.lookups) == {"Hub-RA", "Worker-RA"}
+    assert set(trust_store.lookups) == {"cap-Hub-RA", "cap-Worker-RA"}
 
     # Better Worker QoS and trusted reliability must select both Worker offers.
     selected = hub.job_offers[job_id]
@@ -224,14 +243,14 @@ def test_complete_private_ranking_workflow(monkeypatch, tmp_path):
     submit_messages = [
         message for message in bus.messages if message[2] == "MSG_SUBMIT_RESPONSE"
     ]
-    assert submit_messages[-1][3]["result"] == "success"
+    assert submit_messages[-1][3]["result"] == "accepted"
     assert set(worker.capreg.accepted) == {
         "worker-ra-service-a", "worker-ra-service-b"
     }
     assert set(hub.capreg.rejected) == {"hub-ra-service-a", "hub-ra-service-b"}
 
     # Cloud creation is replaced by a controlled provisioner result. The real Hub
-    # master-info handler must fan out remaining resources and mark the job Running.
+    # master-info handler must fan out remaining resources and mark the job Initialising (Running comes after SA deployment).
     lead_requests = [
         message for message in bus.messages if message[2] == "MSG_CREATE_LEAD_RESOURCE"
     ]
@@ -253,4 +272,4 @@ def test_complete_private_ranking_workflow(monkeypatch, tmp_path):
     assert len(worker_create_messages) == 1
     assert worker_create_messages[0][1] == "Worker-RA"
     assert worker_create_messages[0][3]["master_info"]["k3s_token"] == "test-token"
-    assert hub.job_states[job_id]["state"] == "Running"
+    assert hub.job_states[job_id]["state"] == "Initialising"  # main: Running only after workers and SA are deployed

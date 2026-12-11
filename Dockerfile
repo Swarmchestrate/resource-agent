@@ -56,6 +56,7 @@ RUN arch="$(dpkg --print-architecture)" \
 COPY src/ ./src/
 COPY k3s/ ./k3s
 COPY simulated_data/ ./simulated_data/
+COPY ipfe_resource_ranking/ ./ipfe_resource_ranking/
 
 # Create directories used at runtime
 RUN mkdir -p KB

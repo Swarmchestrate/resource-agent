@@ -34,7 +34,8 @@ def agent_class():
     tree = ast.parse(Path(__file__).with_name('ra_base.py').read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                and node.name == 'ResourceAgent')
-    names = {'_get_cluster_name', '_process_job_requirements',
+    names = {'_get_cluster_name', '_process_job_requirements', '_local_offer',
+             '_encrypt_resource_offers',
              '_find_valid_combinations', '_get_instance_node_labels',
              '_handle_create_lead_resource', '_handle_create_resource_blocking',
              '_handle_selected_offer', '_get_trust_scores_for_offers',
@@ -206,6 +207,10 @@ class ExpansionTests(unittest.TestCase):
                     offer = {'offer': {'ids': {'ms_id': 'audio-class-2', 'offer_id': 'offer',
                                               'res_type': 'edge' if provider == 'edge' else 'cloud',
                                               'provider_id': provider}}}
+                    # Private ranking: full offers come from this RA's own registry
+                    agent.capreg = Mock()
+                    agent.capreg.resource_offer_query_all.return_value = {
+                        'audio-class': offer, 'audio-class-2': offer}
                     message = {'job_id': 'ra-aws-job', 'lead_resource': role == 'master',
                                'leader_resource_name': 'audio-class-2',
                                'offer_info': {'audio-class-2': offer},
@@ -302,7 +307,8 @@ class ExpansionTests(unittest.TestCase):
             path = Path(directory) / 'sat.yaml'
             path.write_text(json.dumps(example()))
             original = path.read_text()
-            agent._process_job_requirements('job', 'client', str(path), 'hub')
+            agent._process_job_requirements('job', 'client', str(path), 'hub',
+                                            {'key_id': 'k', 'config_id': 'c'})
             agent.capreg.resource_offer_generate_from_SAT_file.assert_called_once_with('job', str(path))
             self.assertEqual(path.read_text(), original)
             self.assertFalse(path.with_name('sat.instances.json').exists())
@@ -398,8 +404,11 @@ class ExpansionTests(unittest.TestCase):
         agent.capacity_file = 'capacity.yaml'
         agent.dry_run = False
         agent.capreg = Mock()
-        registry = {'details': {'a': {'ids': {'ms_id': 'details'}},
-                                'b': {'ids': {'ms_id': 'details'}}}}
+        # Private ranking: workers resolve their full offers from their own registry
+        registry = {'details': {
+            offer_id: {'ids': {'ms_id': 'details', 'offer_id': offer_id, 'ra_id': 'ra',
+                               'res_type': 'cloud', 'provider_id': 'aws'}}
+            for offer_id in ('a', 'b')}}
         agent.capreg.resource_offer_query_all.return_value = registry
         agent.capreg.resource_set_get_from_offer.side_effect = lambda offer_id, _: {
             'restype': 'cloud', 'resid': offer_id, 'count': 1}

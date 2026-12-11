@@ -413,50 +413,67 @@ class ResourceAgent:
         return material["public_context"]
 
     def _encrypt_resource_offers(self, job_id, offers, public_context):
-        """Remove plaintext QoS characteristics and attach one IPFE ciphertext."""
+        """Remove plaintext QoS characteristics and attach one IPFE ciphertext.
+
+        Count-aware offers (host count > 1) are lists of instances; every
+        instance is encrypted, so no plaintext QoS leaves this RA.
+        """
+        def protect(offer):
+            if isinstance(offer, list):
+                return [protect(item) for item in offer]
+            if not isinstance(offer, dict) or "ids" not in offer or "characteristics" not in offer:
+                return offer
+            characteristics = offer["characteristics"]
+            raw_values = {
+                # The TKG replaces this placeholder with its trusted score
+                # before ranking; an RA cannot self-assert reliability.
+                "reliability": 0.0,
+                "energy": float(characteristics.get("energy.consumption", 0)),
+                "bandwidth": float(characteristics.get("host.bandwidth", 0)),
+                "latency": float(characteristics.get("latency", 1)),
+                "price": float(characteristics.get("pricing.cost", 0)),
+            }
+            public_offer = {
+                key: value for key, value in offer.items()
+                if key != "characteristics"
+            }
+            public_offer["encrypted_qos"] = encrypt_offer_values(
+                raw_values, public_context
+            )
+            public_offer["private_ranking"] = {
+                "key_id": public_context["key_id"],
+                "config_id": public_context["config_id"],
+            }
+            return public_offer
+
         protected = {}
         for microservice_id, resource_offers in offers.items():
             if not isinstance(resource_offers, dict):
                 protected[microservice_id] = resource_offers
                 continue
-            protected[microservice_id] = {}
-            for offer_id, offer in resource_offers.items():
-                if not isinstance(offer, dict) or "ids" not in offer or "characteristics" not in offer:
-                    protected[microservice_id][offer_id] = offer
-                    continue
-                characteristics = offer["characteristics"]
-                raw_values = {
-                    # The TKG replaces this placeholder with its trusted score
-                    # before ranking; an RA cannot self-assert reliability.
-                    "reliability": 0.0,
-                    "energy": float(characteristics.get("energy.consumption", 0)),
-                    "bandwidth": float(characteristics.get("host.bandwidth", 0)),
-                    "latency": float(characteristics.get("latency", 1)),
-                    "price": float(characteristics.get("pricing.cost", 0)),
-                }
-                public_offer = {
-                    key: value for key, value in offer.items()
-                    if key != "characteristics"
-                }
-                public_offer["encrypted_qos"] = encrypt_offer_values(
-                    raw_values, public_context
-                )
-                public_offer["private_ranking"] = {
-                    "key_id": public_context["key_id"],
-                    "config_id": public_context["config_id"],
-                }
-                protected[microservice_id][offer_id] = public_offer
+            protected[microservice_id] = {
+                offer_id: protect(offer)
+                for offer_id, offer in resource_offers.items()
+            }
         return protected
 
     def _local_offer(self, job_id, microservice_id, offer_id):
-        """Resolve full private offer from this RA's capacity registry."""
-        offers = self.capreg.resource_offer_query_all(job_id)
-        try:
-            return offers[microservice_id][offer_id]
-        except KeyError as exc:
-            raise ValueError(
-                f"Local offer {offer_id} for {microservice_id} is unavailable"
-            ) from exc
+        """Resolve this RA's full offer (with plaintext QoS) from its capacity registry.
+
+        offer_id may be a registry offer id or, for count-aware offers, the id of
+        one instance inside a registry offer.
+        """
+        offers = (self.capreg.resource_offer_query_all(job_id) or {}).get(microservice_id, {})
+        direct = offers.get(offer_id) if isinstance(offers, dict) else None
+        if isinstance(direct, dict) and "ids" in direct:
+            return direct
+        for registry_offer_id, entry in (offers.items() if isinstance(offers, dict) else []):
+            for instance in self._offer_instances(entry):
+                if instance.get("ids", {}).get("offer_id") == offer_id:
+                    instance = copy.deepcopy(instance)
+                    instance["ids"]["registry_offer_id"] = registry_offer_id
+                    return instance
+        raise ValueError(f"Local offer {offer_id} for {microservice_id} is unavailable")
 
     def initialize_peer(self):
         """Initialize P2P peer with configuration"""
@@ -778,6 +795,8 @@ class ResourceAgent:
             all_ras = self.peer.find_peers({"peer_type": "RA"})
             if not ask_yaml:
                 raise ValueError("No resource requirements in application submission")
+            # Private ranking: get per-job keys from the TKG before offers are requested
+            private_ranking_context = self._create_private_ranking_job(job_id)
                 
 
             # Hub RA processes resource requirements and broadcasts to other RAs
@@ -963,7 +982,10 @@ class ResourceAgent:
         )
 
     # cap-lib-DONE: replace this _process_job_requirements func to support cap-lib
-    def _process_job_requirements(self, job_id: str, client_id: str, ask_yaml: str, hub_ra: str):
+    def _process_job_requirements(
+        self, job_id: str, client_id: str, ask_yaml: str, hub_ra: str,
+        private_ranking_context: dict,
+    ):
         self.logger.info("[STAGE=OFFERS RA=%s APP=%s] Evaluating SAT resource requirements",
                          self.ra_id, job_id)
 
@@ -980,6 +1002,10 @@ class ResourceAgent:
         self.logger.info("[STAGE=OFFERS RA=%s APP=%s] Offer generation completed: requirements=%s",
                          self.ra_id, job_id, len(offers))
         self._maybe_dump_capacity("offers reserved", job_id)
+        # Private ranking: strip plaintext QoS and attach one IPFE ciphertext per offer
+        protected_offers = self._encrypt_resource_offers(
+            job_id, offers, private_ranking_context
+        )
     # Ze-comment: by far each RA returns its offer
     # offers should be sent to the main RA now!
        # Send consolidated response to client
@@ -1350,9 +1376,7 @@ class ResourceAgent:
 
         # print(f"[DEBUG] Testing valid combinations loaded from file: {filename}")
         
-        trust_scores = self._get_trust_scores_for_offers(job_id, valid_combinations)
-        self.logger.debug("[STAGE=RANKING RA=%s APP=%s] Trust scores: %s",
-                          self.ra_id, job_id, trust_scores)
+        # Private ranking: trust is applied inside the TKG, not on the hub RA
         if valid_combinations:
             self.logger.info("[STAGE=OFFERS RA=%s APP=%s] Valid combined offers: %s",
                              self.ra_id, job_id, len(valid_combinations))
@@ -1371,20 +1395,15 @@ class ResourceAgent:
                         resource_items.append(f"{ms_id}: {ra_id}")
 
                 combo_str = f"{i}. " + ", ".join(resource_items)
-                self.logger.debug("[STAGE=RANKING RA=%s APP=%s] %s; energy=%.2f bandwidth=%s price=%.2f reliability=%.2f",
-                                  self.ra_id, job_id, combo_str, energy_consumption,
-                                  total_bandwidth, total_price, total_reliability)
+                self.logger.debug("[STAGE=RANKING RA=%s APP=%s] %s; QoS encrypted",
+                                  self.ra_id, job_id, combo_str)
             
             # Randomly select one combination
             # Ze：we will use AI algorithm to select the best combination instead of random selection
             #selected_index = random.randint(0, len(valid_combinations) - 1)
             
             # Using AI algorithm to select the best combination
-            selected_index = self._rank_resource_offers(
-                valid_combinations, job_id, trust_scores)
-            ranked_indices = self._offer_rankings.get(job_id, [selected_index])
-            self._log_ranked_combinations(
-                job_id, valid_combinations, ranked_indices, trust_scores)
+            selected_index = self._rank_resource_offers(valid_combinations, job_id)
             # Convert the NumPy index to a standard Python list of keys
             combination_keys = list(valid_combinations.keys())
 
@@ -1407,10 +1426,8 @@ class ResourceAgent:
                     resource_items.append(f"{ms_id}: {ra_id}")
 
             
-            self.logger.info("[STAGE=RANKING RA=%s APP=%s] Selected nodes=%s energy=%.2f bandwidth=%s price=%.2f reliability=%.2f",
-                             self.ra_id, job_id, ", ".join(resource_items),
-                             energy_consumption, total_bandwidth, total_price,
-                             total_reliability)
+            self.logger.info("[STAGE=RANKING RA=%s APP=%s] Selected nodes=%s; QoS remained encrypted from the hub RA",
+                             self.ra_id, job_id, ", ".join(resource_items))
         else:
             self.logger.error("[STAGE=OFFERS RA=%s APP=%s] No valid combined offers",
                               self.ra_id, job_id)
@@ -1634,97 +1651,61 @@ class ResourceAgent:
             scores_by_ra[ra_id] = scores_by_cap_id[cap_id]
         return scores_by_ra
 
-    def _rank_resource_offers(self,valid_combinations, job_id, trust_scores=None):
-        """Rank resource offers based on QoS attributes using AI algorithm"""
-        # Ze-done: Using the TOSCA library to fetch QoS priorities and populate them into the qos_priority template.
-        # 1) create a qos_priority template
-        # 2) get the qos_priority from the TOSCA
-        # 3) populate the qos_priority template
+    def _rank_resource_offers(self, valid_combinations, job_id):
+        """Rank encrypted offers through the TKG without exposing QoS values to the hub RA.
 
-        qos_data = self.tosca[job_id].get_qos()
-        self.logger.debug("[STAGE=RANKING RA=%s APP=%s] SAT QoS: %s",
-                          self.ra_id, job_id, qos_data)
-        qos_priority = get_qos_priorities(qos_data)
-        self.logger.debug("[STAGE=RANKING RA=%s APP=%s] QoS priorities: %s",
-                          self.ra_id, job_id, qos_priority)
-        if not qos_priority:
-            self.logger.warning("No QoS priorities found in TOSCA, using default priorities")
-            qos_priority = {
-                "reliability": 1,
-                "latency": 1,
-                "energy": 1,
-                "bandwidth": 1,
-                "price": 1
-            }
-        reliability_list = []
-        latency_list = []
-        energy_list = []
-        bandwidth_list = []
-        price_list = []
+        Reliability is not sent by RAs: the TKG replaces it with each owner's trust score
+        from OptimusDB. Trust records are keyed by CAP ID, so the owner sent to the TKG
+        is the offering RA's CAP ID (falling back to its RA ID if unknown).
+        """
+        material = self.private_ranking_jobs.get(job_id)
+        if material is None:
+            raise ValueError("Private-ranking key material is unavailable")
 
-        if trust_scores is None:
-            trust_scores = self._get_trust_scores_for_offers(job_id, valid_combinations)
-        self.logger.debug("[STAGE=RANKING RA=%s APP=%s] Trust scores: %s",
-                          self.ra_id, job_id, trust_scores)
-        # Ze: for each combination we calculate its qos
-        for combination_data in valid_combinations.values():
-            total_energy = 0
-            total_bandwidth = 0
-            total_price = 0
-            total_reliability = 0
-
-            # Ze: we sum the total qos consumption of each combination
-            for ms_id, offers in combination_data.items():
-                for offer_id, resource_data in offers.items():
-                    chars = resource_data.get('characteristics', {})
-                    
-                    total_energy += chars.get('energy.consumption', 0)
-                    total_bandwidth += int(chars.get('host.bandwidth', 0))
-                    total_price += chars.get('pricing.cost', 0)
-                    # Ze-TODO:
-                    ra_id = resource_data.get('ids', {}).get('ra_id')
-                    if ra_id:
-                        trust_score = trust_scores.get(ra_id, 1.0)  # Default to 1.0 if not found
-                    else:
-                        trust_score = 1.0
-                    total_reliability += trust_score
-
-                    # ra_id = resource_data.get('ids', {}).get('ra_id')
-                    # total reliability += trust_scores.get(ra_id, 1) # Default to 1 if not found
-            # Ze-TODO: seems a problem with ranking, we want low energy, high bandwidth, low price, high reliability, low latency. 
-            # So we need to negate the values for energy and price to make them maximization problems.
-            energy_list.append(total_energy)
-            bandwidth_list.append(total_bandwidth)
-            price_list.append(total_price)
-            # Ze-TODO: here we assume reliability and latency are not present in RA's CDT
-            reliability_list.append(total_reliability)
-            self.logger.debug("[STAGE=RANKING RA=%s APP=%s] Combined-offer reliability=%.2f",
-                              self.ra_id, job_id, total_reliability)
-            latency_list.append(1)
-
-
-        offer_data = {
-            "qos_priority": qos_priority,
-            "reliability": reliability_list,
-            "energy": energy_list,
-            "bandwidth": bandwidth_list,
-            "latency": latency_list,
-            "price": price_list
+        cap_ids_by_ra = {
+            ra_id: response.get('cap_id')
+            for ra_id, response in self.job_responses.get(job_id, {}).items()
         }
+        context = material["public_context"]
+        encrypted_offers = {}
+        offer_owners = {}
+        combinations = []
+        for combination_data in valid_combinations.values():
+            offer_ids = []
+            for microservice_id, offers in combination_data.items():
+                for offer_id, offer in offers.items():
+                    private_metadata = offer.get("private_ranking", {})
+                    if (private_metadata.get("key_id") != context["key_id"]
+                            or private_metadata.get("config_id") != context["config_id"]):
+                        raise ValueError("Offer uses wrong private-ranking context")
+                    ra_id = offer.get("ids", {}).get("ra_id")
+                    if not ra_id:
+                        raise ValueError("Encrypted offer is missing RA owner")
+                    token = json.dumps([ra_id, microservice_id, offer_id],
+                                       separators=(",", ":"))
+                    encrypted_offers[token] = offer["encrypted_qos"]
+                    offer_owners[token] = cap_ids_by_ra.get(ra_id) or ra_id
+                    offer_ids.append(token)
+            combinations.append(offer_ids)
 
-        # Save offer data to a JSON file for debugging
-        with open("rank-format.json", "w") as f:
-            json.dump(offer_data, f, indent=2)
-
-        # Ze: AI ranking algorithm takes qos_priority and qos values of each offer combination as input.
-        evaluator = OfferEvaluator(offer_data)
-        #optimal_index = evaluator.rank_offers_without_reliability()
-        optimal_index = evaluator.rank_offers_with_reliability_addition()
-        if not hasattr(self, '_offer_rankings'):
-            self._offer_rankings = {}
-        self._offer_rankings[job_id] = [int(index) for index in optimal_index]
-        # Return first item if optimal_index is not empty
-        return optimal_index[0]
+        response = requests.post(
+            f"{self.tkg_url}/v1/jobs/{job_id}/rank",
+            json={
+                "encrypted_offers": encrypted_offers,
+                "combinations": combinations,
+                "offer_owners": offer_owners,
+            },
+            timeout=120,
+        )
+        response.raise_for_status()
+        scores = decrypt_combination_scores(
+            context,
+            material["functional_key"],
+            response.json(),
+        )
+        self.logger.info("[STAGE=RANKING RA=%s APP=%s] Decrypted combination scores: %s",
+                         self.ra_id, job_id, scores.tolist())
+        return int(np.argmax(scores))
 
     def _log_ranked_combinations(self, job_id, combinations, ranked_indices,
                                  trust_scores, limit=10):
@@ -2469,7 +2450,11 @@ class ResourceAgent:
             return
         self.job_capreg_allocated[job_id] = True  # Mark that we've allocated resources for this job
         instance = message.get('instance', {})
-        offer_id, offer_data = next(iter(instance["resource"].items()))
+        # Private ranking: the hub only sent public ids, so resolve this RA's own full offer locally
+        public_offer = next(iter(instance["resource"].values()))
+        public_ids = public_offer["ids"]
+        offer_id = public_ids["offer_id"]
+        offer_data = self._local_offer(job_id, public_ids["ms_id"], offer_id)
     
         self.logger.debug(f" Offer_data is: mainly to check whether there is resource count? \n {offer_data} \n")
         # 2. Reach into the "ids" block to get the ra_id

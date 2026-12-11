@@ -200,6 +200,8 @@ class DeploymentTests(unittest.TestCase):
             'master_ip': 'public-ip', 'k3s_token': 'token', 'cluster_name': 'app'}
         offer = {'m': {'ids': {'ms_id': 'master', 'offer_id': 'm',
                               'res_type': 'edge', 'provider_id': 'edge'}}}
+        # Private ranking: the lead resolves its full offer from its own registry
+        a.capreg.resource_offer_query_all.return_value = {'master': offer}
         message = {'job_id': 'app', 'hub_ra': 'hub', 'lead_resource': True,
                    'leader_resource_name': 'master', 'offer_info': {'master': offer},
                    'tosca': {'application': 'tosca'},

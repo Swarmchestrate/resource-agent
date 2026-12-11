@@ -26,6 +26,7 @@ jobs:
         with:
           fetch-tags: true
           fetch-depth: 0
+          submodules: recursive   # ipfe_resource_ranking is needed by the TKG and RA image
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
