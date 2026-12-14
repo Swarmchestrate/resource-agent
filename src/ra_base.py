@@ -1963,7 +1963,7 @@ class ResourceAgent:
                 cloud = node_info.get(
                     "cloud", lead_resource_ids["ids"]["provider_id"]
                 )
-                if cloud == "openstack":
+                if cloud in ("openstack", "aws"):
                     ssh_key_path = node_info.get("key_name", "")
             self.logger.debug(f"cloud is {cloud}, ssh_key path is {ssh_key_path} \n")
             # Ze-TODO: temp_port support, should be replaced by fetching from get_cluster() function
@@ -2500,7 +2500,7 @@ class ResourceAgent:
             cloud = cloud_type
         else:
             cloud = node_info.get("cloud", offer_data["ids"]["provider_id"])
-            if cloud == "openstack":
+            if cloud in ("openstack", "aws"):
                 ssh_key_path = node_info.get("key_name", "")
         
         self.logger.debug(f"cloud is {cloud}, ssh_key path is {ssh_key_path} \n")
