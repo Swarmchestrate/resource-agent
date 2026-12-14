@@ -2031,7 +2031,7 @@ class ResourceAgent:
                 f'"security_group_id": "",'
                 f'"resource_name":"{node_name}",'
                 f'"node_labels": {json.dumps(node_labels)},'
-                f'"ssh_user": "ec2-user",'
+                f'"ssh_user": "{ssh_user}",'
                 f'"ssh_key": "{ssh_key_path}",' # Ze: we can make it dynamic later (from capacity/config info) does each provider has its own private key?
                 f'"k3s_role": "{k3s_role}",' # Ze: this should be default
                 f'"custom_ingress_ports": {ports}}}'
@@ -2536,7 +2536,7 @@ class ResourceAgent:
                     f'"security_group_id": "",' # Ze: we can make it dynamic later from cluster-builder lib
                     f'"resource_name":"{node_name}",' # Ze: to think about how to name
                     f'"node_labels": {json.dumps(node_labels)},'
-                    f'"ssh_user": "ec2-user",' # Ze: we can make it dynamic later (from capacity/config info) does each provider has its own ssh user?
+                    f'"ssh_user": "{ssh_user}",'
                  #   f'"ssh_key_name": "",' # Ze: we can make it dynamic later (from capacity/config info) Does each provider has its own key pair?
                     f'"ssh_key": "{ssh_key_path}",' # Ze: we can make it dynamic later (from capacity/config info) does each provider has its own private key?
                     f'"k3s_role": "{k3s_role}",' # Ze: this should be default
