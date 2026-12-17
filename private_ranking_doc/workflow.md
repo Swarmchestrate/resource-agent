@@ -51,7 +51,7 @@ sequenceDiagram
     participant DB as OptimusDB
 
     C->>H: MSG_JOB_SUBMIT (TOSCA SAT)
-    H->>T: POST /v1/jobs (job_id, QoS priorities)
+    H->>T: POST /v1/jobs (job_id, QoS priorities, bounds)
     T->>T: Generate per-job FeDDH master/public key
     T->>T: Derive weighted-score functional key
     T-->>H: Public context + functional key
@@ -87,8 +87,11 @@ endpoint and defaults to `http://trusted-key-generator:8000`.
 
 ### Job setup
 
-The Hub sends the job ID and QoS priorities to `POST /v1/jobs`. The TKG
-returns:
+The Hub sends the job ID, QoS priorities, and numeric bounds to `POST /v1/jobs`.
+Its price bounds are `[0, 5]`; reliability, bandwidth, energy, and latency use
+`[0, 1]`, `[0, 10000]`, `[0, 100]`, and `[0, 1000]`, respectively.
+All CDT values must fit the applicable bounds or offer encryption fails. Price
+differences can still tie after quantization. The TKG returns:
 
 - `public_context`: protocol version, job/key/config IDs, ordered metrics,
   directions, numeric bounds, scales, and FeDDH public key;

@@ -67,6 +67,17 @@ from swch_capreg import SwChCapacityRegistry
 # capreg.initialize_capacity_from_file("sztaki-capacity-raw.yaml")
 #
 
+# Value ranges sent to the TKG when a private-ranking job is created.
+# Every CDT value must fall inside its range, or the RA cannot encrypt the offer.
+# Price is narrowed from the default 0-100 so small price differences are kept.
+PRIVATE_RANKING_BOUNDS = {
+    "reliability": [0.0, 1.0],
+    "bandwidth": [0.0, 10000.0],
+    "energy": [0.0, 100.0],
+    "latency": [0.0, 1000.0],
+    "price": [0.0, 5.0],
+}
+
 
 
 
@@ -401,6 +412,7 @@ class ResourceAgent:
             json={
                 "job_id": job_id,
                 "qos_priority": self._qos_priorities_for_job(job_id),
+                "bounds": PRIVATE_RANKING_BOUNDS,
             },
             timeout=120,
         )

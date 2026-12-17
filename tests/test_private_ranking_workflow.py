@@ -164,13 +164,13 @@ def test_complete_private_ranking_workflow(monkeypatch, tmp_path):
     bus = InProcessBus()
     hub = make_agent(
         "Hub-RA",
-        make_offers("Hub-RA", {"energy": 80, "bandwidth": 100, "price": 80}),
+        make_offers("Hub-RA", {"energy": 80, "bandwidth": 100, "price": 4}),
         bus,
         job_id,
     )
     worker = make_agent(
         "Worker-RA",
-        make_offers("Worker-RA", {"energy": 10, "bandwidth": 9000, "price": 5}),
+        make_offers("Worker-RA", {"energy": 10, "bandwidth": 9000, "price": 1}),
         bus,
         job_id,
     )
@@ -203,6 +203,8 @@ def test_complete_private_ranking_workflow(monkeypatch, tmp_path):
 
     # Hub obtains per-job material through the TKG HTTP API.
     public_context = hub._create_private_ranking_job(job_id)
+    assert tkg_requests[0][1]["bounds"] == ra_base.PRIVATE_RANKING_BOUNDS
+    assert public_context["bounds"]["price"] == [0.0, 5.0]
 
     # Hub creates its local protected response; Worker follows the broadcast path.
     hub._process_job_requirements(
