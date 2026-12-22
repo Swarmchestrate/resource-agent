@@ -4,7 +4,9 @@ Swarmchestrate Client
 Submits resource requests to RA network and compiles responses
 """
 from email import message
+from datetime import date
 from typing import Any
+import json
 import yaml
 import time
 import logging
@@ -14,8 +16,22 @@ from pathlib import Path
 from itertools import product
 from swchp2pcom import SwchPeer
 from twisted.internet import reactor
- 
- 
+
+
+
+def to_json_safe(value):
+    """Return a copy of parsed YAML with dates as ISO strings.
+
+    YAML turns an unquoted 2026-03-12 into a date object, which the P2P
+    library cannot serialise to JSON. datetime is a subclass of date.
+    """
+    if isinstance(value, dict):
+        return {to_json_safe(key): to_json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [to_json_safe(item) for item in value]
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
 
 
 class SwarmchestrateClient:
@@ -30,23 +46,24 @@ class SwarmchestrateClient:
         # Setup minimal logging
         logging.basicConfig(level=logging.WARNING)
         self.logger = logging.getLogger(f"JobClient-{client_id}")
- 
+
     def load_tosca(self, file_path):
         """Load tosca.yaml file with path resolution"""
         try:
             path = Path(file_path)
-           
+
             # Resolve relative paths when running from src directory
             if Path.cwd().name == 'src' and not path.is_absolute() and not str(file_path).startswith('../'):
                 path = Path("../") / file_path
-           
+
             if not path.exists():
                 print(f"File not found: {path.resolve()}")
                 return None
-           
+
             with open(path, 'r') as f:
-                yaml_data = yaml.safe_load(f)
-               
+                yaml_data = to_json_safe(yaml.safe_load(f))
+            json.dumps(yaml_data)  # Fail here, not after joining the network
+
             if yaml_data:
                 print(f"Loaded {len(yaml_data)} resource requests from ask.yaml")
                 # Generate resource summary
@@ -59,10 +76,10 @@ class SwarmchestrateClient:
                 print(f"📋 Resources: {', '.join(resource_details)}")
             else:
                 print("YAML data is None or empty")
-            
+
             return yaml_data
-                
-            
+
+
         except Exception as e:
             print(f"Failed to load ask.yaml: {e}")
             return None
@@ -78,18 +95,29 @@ class SwarmchestrateClient:
             if reactor.running:
                 reactor.callLater(2, reactor.stop)
 
+    def _enter_network(self, hub_host, hub_port, on_entered, action):
+        """Join via the hub and send the request; report any failure and stop."""
+        def on_error(failure):
+            print(f"[ERROR] {action} failed: {failure.getErrorMessage()}")
+            self.stop_client()
+
+        entering = self.peer.enter(hub_host, hub_port)
+        entering.addCallback(lambda _: on_entered())
+        entering.addErrback(on_error)
+        self.peer.start()
+
     def handle_client_request(self, request_path):
         try:
             with open(request_path, 'r') as f:
                 request_data = yaml.safe_load(f)
-            
+
             request_type = request_data.get('request_type', '')
             job_id = request_data.get('job_id', '')
             tosca_path = request_data.get('tosca_path', '')
             hub_host = request_data.get('hub_host', '')
             hub_port = request_data.get('hub_port', 5000)
             gw_RA_id = request_data.get('gw_RA_id', '')
-            
+
             if request_type == 'submit':
                 return self.submit_job(tosca_path, hub_host, hub_port, gw_RA_id)
             elif request_type == 'delete':
@@ -103,7 +131,7 @@ class SwarmchestrateClient:
             else:
                 print(f"Unknown request type: {request_type}")
                 return False
-            
+
         except Exception as e:
             print(f"Failed to handle client request: {e}")
             return False
@@ -112,7 +140,7 @@ class SwarmchestrateClient:
         """Query job status from RA network via hub"""
         print("Swarmchestrate Job Status Query Client")
         print("=" * 60)
- 
+
         # Initialize P2P client
         self.peer = SwchPeer(
             peer_id=self.client_id,
@@ -138,7 +166,7 @@ class SwarmchestrateClient:
 
         self.peer.register_message_handler("MSG_STATE_INFO", _handle_query_response)
 
-        
+
         # Process the message as needed
         # For example, update job status in internal records
         def on_entered():
@@ -149,7 +177,7 @@ class SwarmchestrateClient:
             if not hub_ras:
                 print("Gateway RA {}", {gw_RA_id}, "} not found!")
                 return
- 
+
             hub_ra_id = hub_ras[0]
             print(f"Connected to hub: {hub_ra_id}")
 
@@ -160,25 +188,24 @@ class SwarmchestrateClient:
                 "timestamp": time.time(),
                 "action": "query_job_status_all"
             }
- 
+
             print("Sending job status query all to the selected RA...")
             self.peer.send(hub_ra_id, "MSG_JOB_STATUS_QUERY_ALL", query_message)
             print("Job status query all submitted.")
- 
+
         try:
-            self.peer.enter(hub_host, hub_port).addCallback(lambda _: on_entered())
-            self.peer.start()
- 
+            self._enter_network(hub_host, hub_port, on_entered, "Job status query")
+
         except Exception as e:
             self.logger.error(f"Failed to connect: {e}")
             return False
-    
+
 
     def get_job_status(self, job_id, hub_host="", hub_port=5000, gw_RA_id=""):
         """Query job status from RA network via hub"""
         print("Swarmchestrate Job Status Query Client")
         print("=" * 60)
- 
+
         # Initialize P2P client
         self.peer = SwchPeer(
             peer_id=self.client_id,
@@ -199,7 +226,7 @@ class SwarmchestrateClient:
 
         self.peer.register_message_handler("MSG_STATE_INFO", _handle_query_response)
 
-        
+
         # Process the message as needed
         # For example, update job status in internal records
         def on_entered():
@@ -210,7 +237,7 @@ class SwarmchestrateClient:
             if not hub_ras:
                 print("Gateway RA {}", {gw_RA_id}, "} not found!")
                 return
- 
+
             hub_ra_id = hub_ras[0]
             print(f"Connected to hub: {hub_ra_id}")
 
@@ -221,24 +248,23 @@ class SwarmchestrateClient:
                 "timestamp": time.time(),
                 "action": "query_job_status"
             }
- 
+
             print("Sending job status query to the selected RA...")
             self.peer.send(hub_ra_id, "MSG_JOB_STATUS_QUERY", query_message)
             print("Job status query submitted.")
- 
+
         try:
-            self.peer.enter(hub_host, hub_port).addCallback(lambda _: on_entered())
-            self.peer.start()
- 
+            self._enter_network(hub_host, hub_port, on_entered, f"Job {job_id} status query")
+
         except Exception as e:
             self.logger.error(f"Failed to connect: {e}")
             return False
-        
+
     def delete_job(self, job_id, hub_host="", hub_port=5000, gw_RA_id=""):
         """Delete job from RA network via hub"""
         print("Swarmchestrate Job Deletion Client")
         print("=" * 60)
- 
+
         # Initialize P2P client
         self.peer = SwchPeer(
             peer_id=self.client_id,
@@ -280,7 +306,7 @@ class SwarmchestrateClient:
             if not hub_ras:
                 print("Gateway RA {}", {gw_RA_id}, "} not found!")
                 return
- 
+
             hub_ra_id = hub_ras[0]
             print(f"Connected to hub: {hub_ra_id}")
 
@@ -291,25 +317,24 @@ class SwarmchestrateClient:
                 "timestamp": time.time(),
                 "action": "delete_job"
             }
- 
+
             print("Sending job deletion request to the selected RA...")
             self.peer.send(hub_ra_id, "MSG_JOB_DELETE", delete_message)
             print("Job deletion request submitted.")
- 
+
         try:
-            self.peer.enter(hub_host, hub_port).addCallback(lambda _: on_entered())
-            self.peer.start()
- 
+            self._enter_network(hub_host, hub_port, on_entered, f"Job {job_id} deletion")
+
         except Exception as e:
             self.logger.error(f"Failed to connect: {e}")
             return False
-            
-            
+
+
     def delete_job_all(self, hub_host="", hub_port=5000, gw_RA_id=""):
         """Delete all jobs from RA network via hub"""
         print("Swarmchestrate Job Deletion Client")
         print("=" * 60)
- 
+
         # Initialize P2P client
         self.peer = SwchPeer(
             peer_id=self.client_id,
@@ -354,7 +379,7 @@ class SwarmchestrateClient:
             if not hub_ras:
                 print("Gateway RA {}", {gw_RA_id}, "} not found!")
                 return
- 
+
             hub_ra_id = hub_ras[0]
             print(f"Connected to hub: {hub_ra_id}")
 
@@ -365,20 +390,19 @@ class SwarmchestrateClient:
                 "timestamp": time.time(),
                 "action": "delete_job_all"
             }
- 
+
             print("Sending request to delete all jobs to the selected RA...")
             self.peer.send(hub_ra_id, "MSG_JOB_DELETE_ALL", delete_message)
             print("All Job deletion request submitted.")
- 
+
         try:
-            self.peer.enter(hub_host, hub_port).addCallback(lambda _: on_entered())
-            self.peer.start()
- 
+            self._enter_network(hub_host, hub_port, on_entered, "Job deletion")
+
         except Exception as e:
             self.logger.error(f"Failed to connect: {e}")
             return False
-    
-    
+
+
     def _handle_submit_response(self, peer_id: str, message: dict[str, Any]):
         """Remain connected after acceptance; stop on the terminal deployment result."""
         if self.job_complete:
@@ -414,7 +438,7 @@ class SwarmchestrateClient:
         print(ask_data)
         print("Swarmchestrate Job Submission Client")
         print("=" * 60)
- 
+
 
         # Initialize P2P client
         self.peer = SwchPeer(
@@ -422,7 +446,7 @@ class SwarmchestrateClient:
             enable_rejoin=False,
             metadata={"peer_type": "JOB_CLIENT", "client_id": self.client_id}
         )
- 
+
         # Register response handler
         self.job_complete = False
         self.submission_result = None
@@ -456,7 +480,7 @@ class SwarmchestrateClient:
             if not hub_ras:
                 print("Gateway RA {}", {gw_RA_id}, "} not found!")
                 return
- 
+
             hub_ra_id = hub_ras[0]
             print(f"Connected to hub: {hub_ra_id}")
 
@@ -468,15 +492,14 @@ class SwarmchestrateClient:
                 "timestamp": time.time(),
                 "action": "broadcast_job"
             }
- 
+
             print("Sending job to the selected RA...")
             self.peer.send(hub_ra_id, "MSG_JOB_SUBMIT", job_message)
             print("Job submitted.")
- 
+
         try:
-            self.peer.enter(hub_host, hub_port).addCallback(lambda _: on_entered())
-            self.peer.start()
- 
+            self._enter_network(hub_host, hub_port, on_entered, "Job submission")
+
         except Exception as e:
             self.logger.error(f"Failed to connect: {e}")
             return False
@@ -488,12 +511,12 @@ class SwarmchestrateClient:
 def main():
     if len(sys.argv) < 2:
         sys.exit("Error: One parameter is required: {Path of client_request.yaml file}")
- 
+
     request_yaml_path = sys.argv[1]
     client = SwarmchestrateClient()
     # Ze: How to implement this? submit a file, which defines the action and contains required information?
     client.handle_client_request(request_yaml_path)
- 
+
 if __name__ == "__main__":
     main()
 
