@@ -35,6 +35,7 @@ Step 4: Provision Swarm Cluster
 - The main RA launches a Lead Resource (selected at random) and deploys the k3s master node on it using the Cluster Builder library.
 - The main RA prepares the Swarm Agent configuration files, copies the deployment manifests of all system components to the master node, and applies them.
 - The main RA launches the remaining resources and deploys k3s worker nodes to join the master node using the Cluster Builder library.
+- The lead Swarm Agent runs in `swarm-system` and uses `swchmonclient` to deploy the monitoring stack in `default`. The [Swarm Agent DaemonSet](k3s/02-daemonset-swarm-agent.yaml) sets `SA_MON_NAMESPACE` to `default` and `MON_CLIENT_STOMP_HOST` to `emsserver-ems-server.default`.
 
 
 #### Handling application query request:
@@ -59,7 +60,7 @@ Step 3: Rank and Select Deployment Offer
 ---
 
 Step 4: Provision Swarm Cluster
-- Deploy monitoring system and AI reconfiguration agent.
+- Deploy the AI reconfiguration agent.
 
 #### Handling capacity query request:
 - Return the capacity status of the given RA ID.
