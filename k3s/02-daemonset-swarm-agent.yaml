@@ -29,8 +29,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.labels['role']
+        - name: SA_MON_NAMESPACE
+          value: "default"
         - name: MON_CLIENT_STOMP_HOST
-          value: "emsserver-ems-server.swarm-system"
+          value: "emsserver-ems-server.default"
         - name: SA_RECONF_MODE
           value: "auto"
         # replayed metric values, present only when deploy-sa.sh was given SIM_METRICS
